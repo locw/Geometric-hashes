@@ -1,0 +1,1420 @@
+import hashlib
+import heapq
+import math
+import re
+from collections import deque
+from numbers import Number
+
+
+# ============================================================
+# 1. PURE-PYTHON LSH BIT HASHER
+# ============================================================
+
+def bit_hash(value, bits=12):
+    """Convert text or a number into a stable SimHash address."""
+
+    if bits not in (12, 16, 64):
+        raise ValueError("bits must be 12, 16 or 64")
+
+    if isinstance(value, Number):
+        features = ["NUM:" + format(float(value), ".12g")]
+    else:
+        text = str(value).lower()
+        words = re.findall(r"[a-z0-9]+", text)
+        features = words[:]
+        features += [
+            "CHAR:" + text[i:i + 3]
+            for i in range(max(0, len(text) - 2))
+        ]
+
+    if not features:
+        features = ["EMPTY"]
+
+    scores = [0] * bits
+
+    for feature in features:
+        digest = hashlib.blake2b(
+            feature.encode("utf-8"),
+            digest_size=8
+        ).digest()
+
+        number = int.from_bytes(digest, "big")
+
+        for i in range(bits):
+            scores[i] += 1 if (number >> i) & 1 else -1
+
+    address = 0
+
+    for i, score in enumerate(scores):
+        if score >= 0:
+            address |= (1 << i)
+
+    return address
+
+
+# ============================================================
+# 2. DISCRETE DISTANCE
+# ============================================================
+
+def hamming(a, b):
+    return (a ^ b).bit_count()
+
+
+# ============================================================
+# 3. BASIC TOKENIZER
+# ============================================================
+
+class BasicTokenizer:
+
+    def tokenize(self, value):
+        text = str(value).lower()
+        return re.findall(r"[a-z0-9]+(?:'[a-z]+)?", text)
+
+    def token_count(self, value):
+        return len(self.tokenize(value))
+
+    def unique_tokens(self, value):
+        return list(dict.fromkeys(self.tokenize(value)))
+
+    def overlap(self, tokens_a, tokens_b):
+        a = set(tokens_a)
+        b = set(tokens_b)
+
+        if not a and not b:
+            return 1.0
+        if not a or not b:
+            return 0.0
+
+        return len(a & b) / len(a | b)
+
+
+# ============================================================
+# 4. CONTINUOUS GEOMETRY BRIDGE
+# ============================================================
+
+class PolytopeManifoldBridge:
+
+    def __init__(self, bits=12):
+        self.bits = bits
+
+    def to_continuous(self, address):
+        return [
+            1.0 if (address >> i) & 1 else -1.0
+            for i in range(self.bits)
+        ]
+
+    def to_discrete(self, vector):
+        if len(vector) != self.bits:
+            raise ValueError("Incorrect coordinate dimension")
+
+        address = 0
+
+        for i, value in enumerate(vector):
+            if value >= 0:
+                address |= (1 << i)
+
+        return address
+
+    def interpolate(self, a, b, amount):
+        if len(a) != len(b):
+            raise ValueError("Vector dimensions must match")
+
+        amount = max(0.0, min(1.0, amount))
+
+        return [
+            x + amount * (y - x)
+            for x, y in zip(a, b)
+        ]
+
+    def rotate(self, vector, i, j, angle):
+        if not (
+            0 <= i < self.bits
+            and 0 <= j < self.bits
+            and i != j
+        ):
+            raise ValueError("Invalid rotation axes")
+
+        result = vector[:]
+        cosine = math.cos(angle)
+        sine = math.sin(angle)
+
+        x = vector[i]
+        y = vector[j]
+
+        result[i] = x * cosine - y * sine
+        result[j] = x * sine + y * cosine
+
+        return result
+
+    def euclidean(self, a, b):
+        return math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)))
+
+    def manhattan(self, a, b):
+        return sum(abs(x - y) for x, y in zip(a, b))
+
+    def cosine(self, a, b):
+        dot = sum(x * y for x, y in zip(a, b))
+        norm_a = math.sqrt(sum(x * x for x in a))
+        norm_b = math.sqrt(sum(y * y for y in b))
+
+        if norm_a == 0 or norm_b == 0:
+            return 1.0
+
+        return 1.0 - dot / (norm_a * norm_b)
+
+    def distance(self, a, b, metric="euclidean"):
+        if len(a) != len(b):
+            raise ValueError("Vector dimensions must match")
+
+        if metric == "euclidean":
+            return self.euclidean(a, b)
+        if metric == "manhattan":
+            return self.manhattan(a, b)
+        if metric == "cosine":
+            return self.cosine(a, b)
+
+        raise ValueError("Unknown distance metric")
+
+
+# ============================================================
+# 4B. ANGULAR POLYTOPE BRIDGE
+# ============================================================
+
+class AngularPolytopeBridge:
+    """
+    Maps binary addresses onto a unit circle.
+
+    theta(address) = 2*pi*address / 2**bits
+    """
+
+    def __init__(self, bits=12):
+        if bits not in (12, 16, 64):
+            raise ValueError("bits must be 12, 16 or 64")
+
+        self.bits = bits
+        self.vertices = 1 << bits
+        self.two_pi = 2.0 * math.pi
+
+    def validate_address(self, address):
+        if not isinstance(address, int):
+            raise TypeError("Address must be an integer")
+        if not 0 <= address < self.vertices:
+            raise ValueError("Invalid vertex address")
+
+    def bit_angle(self, bit):
+        if not 0 <= bit < self.bits:
+            raise ValueError("Invalid bit index")
+
+        return self.two_pi * (1 << bit) / self.vertices
+
+    def to_angle(self, address):
+        self.validate_address(address)
+        return self.two_pi * address / self.vertices
+
+    def to_circle(self, angle):
+        return math.cos(angle), math.sin(angle)
+
+    def embed(self, address):
+        angle = self.to_angle(address)
+        x, y = self.to_circle(angle)
+
+        return {
+            "address": address,
+            "angle": angle,
+            "x": x,
+            "y": y
+        }
+
+    def angular_distance(self, angle_a, angle_b):
+        difference = angle_a - angle_b
+
+        return abs(math.atan2(
+            math.sin(difference),
+            math.cos(difference)
+        ))
+
+    def chord_distance(self, angle_a, angle_b):
+        a = self.to_circle(angle_a)
+        b = self.to_circle(angle_b)
+
+        return math.sqrt(
+            (a[0] - b[0]) ** 2 +
+            (a[1] - b[1]) ** 2
+        )
+
+    def deform_bit(self, address, bit, amount=1.0):
+        self.validate_address(address)
+
+        if not 0 <= bit < self.bits:
+            raise ValueError("Invalid bit index")
+        if not 0.0 <= amount <= 1.0:
+            raise ValueError("amount must be between 0 and 1")
+
+        original_angle = self.to_angle(address)
+        bit_value = (address >> bit) & 1
+        direction = 1.0 if bit_value == 0 else -1.0
+
+        displacement = direction * self.bit_angle(bit) * amount
+        new_angle = (original_angle + displacement) % self.two_pi
+        flipped_address = address ^ (1 << bit)
+
+        return {
+            "original_address": address,
+            "flipped_address": flipped_address,
+            "bit": bit,
+            "amount": amount,
+            "original_angle": original_angle,
+            "angular_displacement": displacement,
+            "angle": new_angle,
+            "circle": self.to_circle(new_angle)
+        }
+
+    def deform_bits(self, address, amounts):
+        self.validate_address(address)
+
+        original_angle = self.to_angle(address)
+        total_displacement = 0.0
+        flipped_address = address
+
+        for bit, amount in amounts.items():
+            if not 0 <= bit < self.bits:
+                raise ValueError("Invalid bit index")
+            if not 0.0 <= amount <= 1.0:
+                raise ValueError(
+                    "Each deformation amount must be between 0 and 1"
+                )
+
+            bit_value = (address >> bit) & 1
+            direction = 1.0 if bit_value == 0 else -1.0
+
+            total_displacement += (
+                direction * self.bit_angle(bit) * amount
+            )
+
+            if amount == 1.0:
+                flipped_address ^= (1 << bit)
+
+        new_angle = (
+            original_angle + total_displacement
+        ) % self.two_pi
+
+        return {
+            "original_address": address,
+            "flipped_address": flipped_address,
+            "amounts": amounts.copy(),
+            "original_angle": original_angle,
+            "angular_displacement": total_displacement,
+            "angle": new_angle,
+            "circle": self.to_circle(new_angle)
+        }
+
+    def nearest_address(self, angle):
+        normalized = angle % self.two_pi
+
+        return round(
+            normalized * self.vertices / self.two_pi
+        ) % self.vertices
+
+
+# ============================================================
+# 5. GLOBAL POLYTOPE AMPLITUDE FIELD
+# ============================================================
+
+class PolytopeAmplitudeField:
+    """
+    Original scalar-coupling evolution remains available.
+
+    New weighted evolution gives each hypercube edge
+    its own independently learnable weight.
+
+    Added: independent reference Hebbian layer that can
+    apply a penalty to the main edge weights.
+    """
+
+    def __init__(self, bits=12, coupling=0.1, decay=0.01):
+        if bits not in (12, 16, 64):
+            raise ValueError("Unsupported bit dimension")
+        if coupling < 0:
+            raise ValueError("Coupling must be nonnegative")
+        if decay < 0:
+            raise ValueError("Decay must be nonnegative")
+
+        self.bits = bits
+        self.vertices = 1 << bits
+        self.coupling = coupling
+        self.decay = decay
+
+        self.amplitudes = [0.0] * self.vertices
+        self.sources = [0.0] * self.vertices
+        self.iteration = 0
+        self.last_velocity = [0.0] * self.vertices
+
+        # NEW: Learnable edge weights.
+        # Missing edges use self.coupling as their initial weight.
+        self.edge_weights = {}
+        self.eta = 0.01
+        self.weight_decay = 0.001
+
+        # ====================================================
+        # REFERENCE HEBBIAN LAYER (additive only)
+        # ====================================================
+        self.reference_weights = {}
+        self.eta_ref = 0.01
+        self.weight_decay_ref = 0.001
+        self.gamma = 0.1          # penalty strength on main layer
+
+    # --------------------------------------------------------
+    # HYPERCUBE NEIGHBORHOOD
+    # --------------------------------------------------------
+
+    def neighbors(self, address):
+        if not 0 <= address < self.vertices:
+            raise ValueError("Invalid vertex address")
+
+        return [
+            address ^ (1 << bit)
+            for bit in range(self.bits)
+        ]
+
+    # --------------------------------------------------------
+    # INPUT OCCUPATION
+    # --------------------------------------------------------
+
+    def set_source(self, address, strength):
+        if not 0 <= address < self.vertices:
+            raise ValueError("Invalid vertex address")
+        self.sources[address] = float(strength)
+
+    def add_source(self, address, strength):
+        if not 0 <= address < self.vertices:
+            raise ValueError("Invalid vertex address")
+        self.sources[address] += float(strength)
+
+    def clear_source(self, address):
+        if not 0 <= address < self.vertices:
+            raise ValueError("Invalid vertex address")
+        self.sources[address] = 0.0
+
+    def clear_all_sources(self):
+        self.sources = [0.0] * self.vertices
+
+    # --------------------------------------------------------
+    # DIRECT AMPLITUDE MODIFICATION
+    # --------------------------------------------------------
+
+    def inject_amplitude(self, address, amount=1.0):
+        if not 0 <= address < self.vertices:
+            raise ValueError("Invalid vertex address")
+        self.amplitudes[address] += float(amount)
+
+    def set_amplitude(self, address, value):
+        if not 0 <= address < self.vertices:
+            raise ValueError("Invalid vertex address")
+        self.amplitudes[address] = float(value)
+
+    def get_amplitude(self, address):
+        if not 0 <= address < self.vertices:
+            raise ValueError("Invalid vertex address")
+        return self.amplitudes[address]
+
+    # --------------------------------------------------------
+    # ORIGINAL SCALAR-COUPLING VELOCITY
+    # --------------------------------------------------------
+
+    def calculate_velocity(self):
+        velocity = [0.0] * self.vertices
+
+        for vertex in range(self.vertices):
+            amplitude = self.amplitudes[vertex]
+
+            propagation = sum(
+                self.amplitudes[neighbor] - amplitude
+                for neighbor in self.neighbors(vertex)
+            )
+
+            velocity[vertex] = (
+                self.sources[vertex]
+                + self.coupling * propagation
+                - self.decay * amplitude
+            )
+
+        return velocity
+
+    # --------------------------------------------------------
+    # ORIGINAL EVOLUTION
+    # --------------------------------------------------------
+
+    def evolve(self, dt=0.01):
+        if dt <= 0:
+            raise ValueError("dt must be positive")
+
+        velocity = self.calculate_velocity()
+
+        self.amplitudes = [
+            amplitude + dt * rate
+            for amplitude, rate in zip(
+                self.amplitudes,
+                velocity
+            )
+        ]
+
+        self.last_velocity = velocity
+        self.iteration += 1
+
+        return {
+            "iteration": self.iteration,
+            "max_amplitude": max(
+                self.amplitudes,
+                key=abs
+            ),
+            "max_absolute_amplitude": max(
+                abs(x) for x in self.amplitudes
+            )
+        }
+
+    def evolve_steps(self, steps=10, dt=0.01):
+        if steps < 0:
+            raise ValueError("steps must be nonnegative")
+
+        history = []
+
+        for _ in range(steps):
+            history.append(self.evolve(dt))
+
+        return history
+
+    # --------------------------------------------------------
+    # STATE VECTOR
+    # --------------------------------------------------------
+
+    def state_vector(self):
+        return self.amplitudes[:]
+
+    def velocity_vector(self):
+        return self.calculate_velocity()
+
+    def state_norm(self):
+        return math.sqrt(sum(x * x for x in self.amplitudes))
+
+    def total_amplitude(self):
+        return sum(self.amplitudes)
+
+    # --------------------------------------------------------
+    # STRONGEST VERTICES
+    # --------------------------------------------------------
+
+    def strongest_vertices(self, limit=10):
+        ranked = sorted(
+            enumerate(self.amplitudes),
+            key=lambda item: abs(item[1]),
+            reverse=True
+        )
+
+        return [
+            {
+                "vertex": address,
+                "amplitude": amplitude
+            }
+            for address, amplitude in ranked[:limit]
+        ]
+
+    # --------------------------------------------------------
+    # FIELD STATISTICS
+    # --------------------------------------------------------
+
+    def stats(self):
+        active = sum(
+            1 for value in self.amplitudes
+            if abs(value) > 1e-12
+        )
+
+        return {
+            "dimensions": self.bits,
+            "vertices": self.vertices,
+            "active_amplitudes": active,
+            "iteration": self.iteration,
+            "state_norm": self.state_norm(),
+            "total_amplitude": self.total_amplitude(),
+            "coupling": self.coupling,
+            "decay": self.decay
+        }
+
+    # ========================================================
+    # NEW: LEARNABLE HYPERCUBE EDGE WEIGHTS
+    # ========================================================
+
+    def edge_key(self, u, v):
+        if not 0 <= u < self.vertices:
+            raise ValueError("Invalid vertex address")
+        if not 0 <= v < self.vertices:
+            raise ValueError("Invalid vertex address")
+        if hamming(u, v) != 1:
+            raise ValueError("Vertices must be hypercube neighbors")
+
+        return min(u, v), max(u, v)
+
+    def get_edge_weight(self, u, v):
+        key = self.edge_key(u, v)
+        return self.edge_weights.get(key, self.coupling)
+
+    def set_edge_weight(self, u, v, weight):
+        key = self.edge_key(u, v)
+        self.edge_weights[key] = float(weight)
+
+    def weighted_neighbors(self, address):
+        return [
+            (neighbor, self.get_edge_weight(address, neighbor))
+            for neighbor in self.neighbors(address)
+        ]
+
+    # --------------------------------------------------------
+    # WEIGHTED VELOCITY
+    # --------------------------------------------------------
+
+    def calculate_weighted_velocity(self):
+        velocity = [0.0] * self.vertices
+
+        for vertex in range(self.vertices):
+            amplitude = self.amplitudes[vertex]
+            propagation = 0.0
+
+            for neighbor in self.neighbors(vertex):
+                weight = self.get_edge_weight(vertex, neighbor)
+
+                propagation += (
+                    weight *
+                    (self.amplitudes[neighbor] - amplitude)
+                )
+
+            velocity[vertex] = (
+                self.sources[vertex]
+                + propagation
+                - self.decay * amplitude
+            )
+
+        return velocity
+
+    # --------------------------------------------------------
+    # WEIGHTED EVOLUTION
+    # --------------------------------------------------------
+
+    def evolve_weighted(self, dt=0.01):
+        if dt <= 0:
+            raise ValueError("dt must be positive")
+
+        velocity = self.calculate_weighted_velocity()
+
+        self.amplitudes = [
+            amplitude + dt * rate
+            for amplitude, rate in zip(
+                self.amplitudes,
+                velocity
+            )
+        ]
+
+        self.last_velocity = velocity
+        self.iteration += 1
+
+        return {
+            "iteration": self.iteration,
+            "max_absolute_amplitude": max(
+                abs(x) for x in self.amplitudes
+            )
+        }
+
+    # --------------------------------------------------------
+    # LEARN EDGE WEIGHTS  (ORIGINAL – unchanged)
+    # --------------------------------------------------------
+
+    def learn_edge_weights(self, eta=None, weight_decay=None):
+        """
+        W_uv(new) = W_uv(old) + eta*a_u*a_v - lambda*W_uv(old)
+        """
+
+        if eta is None:
+            eta = self.eta
+        if weight_decay is None:
+            weight_decay = self.weight_decay
+
+        if eta < 0:
+            raise ValueError("eta must be nonnegative")
+        if weight_decay < 0:
+            raise ValueError("weight_decay must be nonnegative")
+
+        self.eta = eta
+        self.weight_decay = weight_decay
+
+        updated_edges = 0
+
+        for u in range(self.vertices):
+            amplitude_u = self.amplitudes[u]
+
+            for bit in range(self.bits):
+                v = u ^ (1 << bit)
+
+                # Each undirected edge is updated once.
+                if u >= v:
+                    continue
+
+                key = (u, v)
+
+                old_weight = self.edge_weights.get(
+                    key,
+                    self.coupling
+                )
+
+                amplitude_v = self.amplitudes[v]
+
+                delta = (
+                    eta * amplitude_u * amplitude_v
+                    - weight_decay * old_weight
+                )
+
+                self.edge_weights[key] = old_weight + delta
+                updated_edges += 1
+
+        return {
+            "updated_edges": updated_edges,
+            "stored_edges": len(self.edge_weights),
+            "eta": eta,
+            "weight_decay": weight_decay
+        }
+
+    # ========================================================
+    # REFERENCE HEBBIAN LAYER (new methods only)
+    # ========================================================
+
+    def get_reference_weight(self, u, v):
+        key = self.edge_key(u, v)
+        return self.reference_weights.get(key, 0.0)
+
+    def set_reference_weight(self, u, v, weight):
+        key = self.edge_key(u, v)
+        self.reference_weights[key] = float(weight)
+
+    def learn_reference_weights(self, eta_ref=None, weight_decay_ref=None):
+        """
+        R_uv(new) = R_uv(old) + eta_ref * a_u * a_v - lambda_ref * R_uv(old)
+        """
+        if eta_ref is None:
+            eta_ref = self.eta_ref
+        if weight_decay_ref is None:
+            weight_decay_ref = self.weight_decay_ref
+
+        if eta_ref < 0:
+            raise ValueError("eta_ref must be nonnegative")
+# ============================================================
+# 11. SPARSE SIMPLICIAL + SYMMETRY OVERLAY
+#     Additive extension: original classes remain untouched.
+# ============================================================
+
+from collections import OrderedDict
+
+
+class PolytopeSimplicialOverlay:
+    """
+    Sparse relational overlay for an existing PolytopeLSHMemory.
+
+    Adds:
+      - Bit-axis symmetry orbits
+      - Directional edge skew
+      - 4-cycle square completion
+      - Ordered trigram triangles
+      - Triangle geometry classification
+      - Temporary simplicial amplitude pumping
+
+    Does not modify the underlying amplitude field's equations
+    or its existing edge/reference weights.
+    """
+
+    def __init__(
+        self,
+        memory,
+        max_triangles=4096,
+        triangle_learning_rate=0.05,
+        symmetry_learning_rate=0.01,
+        square_threshold=0.15
+    ):
+        self.memory = memory
+        self.field = memory.amplitude_field
+        self.bits = memory.bits
+
+        self.max_triangles = max_triangles
+        self.triangle_learning_rate = triangle_learning_rate
+        self.symmetry_learning_rate = symmetry_learning_rate
+        self.square_threshold = square_threshold
+
+        # One aggregate channel per bit axis.
+        self.axis_weights = [0.0] * self.bits
+
+        # Sparse directional scores keyed by undirected edge.
+        # Positive/negative sign records direction relative
+        # to the canonical (smaller address -> larger address).
+        self.edge_skew = {}
+
+        # Ordered triangle registry:
+        # (address_1, address_2, address_3) -> metadata.
+        self.triangles = OrderedDict()
+
+        self.triangle_events = 0
+        self.symmetry_events = 0
+
+    # --------------------------------------------------------
+    # EDGE HELPERS
+    # --------------------------------------------------------
+
+    def edge_key(self, u, v):
+        return min(u, v), max(u, v)
+
+    def edge_axis(self, u, v):
+        difference = u ^ v
+
+        if difference == 0 or difference.bit_count() != 1:
+            raise ValueError("Vertices must be hypercube neighbors")
+
+        return difference.bit_length() - 1
+
+    # --------------------------------------------------------
+    # PAIRWISE SYMMETRY AND DIRECTIONAL SKEW
+    # --------------------------------------------------------
+
+    def observe_pairwise(self, learning_rate=None):
+        """
+        Aggregate local co-activation by bit axis and record
+        directional asymmetry from the latest field velocity.
+        """
+        if learning_rate is None:
+            learning_rate = self.symmetry_learning_rate
+
+        if learning_rate < 0:
+            raise ValueError("learning_rate must be nonnegative")
+
+        amplitudes = self.field.amplitudes
+        velocities = self.field.last_velocity
+
+        updated = 0
+
+        for u in range(self.field.vertices):
+            au = amplitudes[u]
+            vu = velocities[u]
+
+            if abs(au) < 1e-12 and abs(vu) < 1e-12:
+                continue
+
+            for bit in range(self.bits):
+                v = u ^ (1 << bit)
+
+                if u >= v:
+                    continue
+
+                av = amplitudes[v]
+                vv = velocities[v]
+
+                coactivation = au * av
+                directional = au * vv - av * vu
+
+                self.axis_weights[bit] += (
+                    learning_rate * coactivation
+                )
+
+                key = (u, v)
+                self.edge_skew[key] = (
+                    self.edge_skew.get(key, 0.0)
+                    + learning_rate * directional
+                )
+
+                updated += 1
+
+        self.symmetry_events += 1
+
+        return {
+            "updated_edge_observations": updated,
+            "axis_weights": self.axis_weights[:],
+            "stored_skew_edges": len(self.edge_skew)
+        }
+
+    def symmetry_profile(self):
+        return {
+            "axis_weights": self.axis_weights[:],
+            "stored_skew_edges": len(self.edge_skew),
+            "symmetry_events": self.symmetry_events
+        }
+
+    def get_edge_skew(self, u, v):
+        key = self.edge_key(u, v)
+        value = self.edge_skew.get(key, 0.0)
+
+        # Return skew in the requested direction.
+        return value if u <= v else -value
+
+    def classify_edge(self, u, v, skew_threshold=0.01):
+        weight = self.field.get_edge_weight(u, v)
+        skew = self.get_edge_skew(u, v)
+
+        if abs(skew) <= skew_threshold:
+            relation = "symmetric"
+        else:
+            relation = "directional"
+
+        return {
+            "u": u,
+            "v": v,
+            "weight": weight,
+            "skew": skew,
+            "classification": relation
+        }
+
+    # --------------------------------------------------------
+    # 4-CYCLE SQUARE COMPLETION
+    # --------------------------------------------------------
+
+    def square_completion_candidates(
+        self,
+        threshold=None,
+        max_candidates=100
+    ):
+        """
+        Find square faces with three strong sides and one
+        comparatively weak side.
+
+        These are inferred candidates only. No base edge
+        weights are changed.
+        """
+        if threshold is None:
+            threshold = self.square_threshold
+
+        candidates = {}
+
+        for u in range(self.field.vertices):
+            for i in range(self.bits):
+                for j in range(i + 1, self.bits):
+                    vi = u ^ (1 << i)
+                    vj = u ^ (1 << j)
+                    vij = vi ^ (1 << j)
+
+                    square_edges = [
+                        (u, vi),
+                        (vi, vij),
+                        (vij, vj),
+                        (vj, u)
+                    ]
+
+                    weights = [
+                        self.field.get_edge_weight(a, b)
+                        for a, b in square_edges
+                    ]
+
+                    for missing_index in range(4):
+                        missing_weight = weights[missing_index]
+
+                        other_weights = [
+                            weights[k]
+                            for k in range(4)
+                            if k != missing_index
+                        ]
+
+                        if (
+                            all(w >= threshold for w in other_weights)
+                            and missing_weight < threshold
+                        ):
+                            a, b = square_edges[missing_index]
+                            key = self.edge_key(a, b)
+
+                            evidence = min(other_weights)
+
+                            previous = candidates.get(key)
+
+                            if (
+                                previous is None
+                                or evidence > previous["evidence"]
+                            ):
+                                candidates[key] = {
+                                    "u": key[0],
+                                    "v": key[1],
+                                    "missing_weight": missing_weight,
+                                    "evidence": evidence,
+                                    "axis": self.edge_axis(a, b),
+                                    "square": (u, vi, vij, vj)
+                                }
+
+        ranked = sorted(
+            candidates.values(),
+            key=lambda item: item["evidence"],
+            reverse=True
+        )
+
+        return ranked[:max_candidates]
+
+    # --------------------------------------------------------
+    # TRIGRAM REGISTRY
+    # --------------------------------------------------------
+
+    def add_trigram(self, token_a, token_b, token_c):
+        """
+        Store an ordered trigram using the same address function
+        as the main memory.
+        """
+        tokens = (token_a, token_b, token_c)
+        addresses = tuple(
+            self.memory.address(token)
+            for token in tokens
+        )
+
+        # A geometric triangle requires three distinct vertices.
+        if len(set(addresses)) != 3:
+            return None
+
+        if addresses in self.triangles:
+            item = self.triangles.pop(addresses)
+            item["count"] += 1
+            item["weight"] += self.triangle_learning_rate
+            self.triangles[addresses] = item
+        else:
+            item = {
+                "tokens": tokens,
+                "vertices": addresses,
+                "count": 1,
+                "weight": self.triangle_learning_rate
+            }
+            self.triangles[addresses] = item
+
+        while len(self.triangles) > self.max_triangles:
+            self.triangles.popitem(last=False)
+
+        self.triangle_events += 1
+
+        return {
+            "tokens": tokens,
+            "vertices": addresses,
+            "count": item["count"],
+            "weight": item["weight"]
+        }
+
+    def add_record_trigrams(self, record):
+        tokens = record["tokens"]
+        added = []
+
+        for i in range(len(tokens) - 2):
+            result = self.add_trigram(
+                tokens[i],
+                tokens[i + 1],
+                tokens[i + 2]
+            )
+
+            if result is not None:
+                added.append(result)
+
+        return added
+
+    # --------------------------------------------------------
+    # TRIANGLE GEOMETRY
+    # --------------------------------------------------------
+
+    def classify_triangle(self, vertices):
+        if len(vertices) != 3:
+            raise ValueError("A triangle requires three vertices")
+
+        u, v, w = vertices
+
+        distances = (
+            hamming(u, v),
+            hamming(v, w),
+            hamming(u, w)
+        )
+
+        a, b, c = sorted(distances)
+
+        if a == c:
+            classification = "equilateral"
+        elif a == b or b == c:
+            classification = "isosceles"
+        else:
+            classification = "scalene"
+
+        return {
+            "vertices": vertices,
+            "distances": distances,
+            "sorted_distances": (a, b, c),
+            "classification": classification
+        }
+
+    def triangle_details(self, limit=20):
+        results = []
+
+        for item in reversed(self.triangles.values()):
+            geometry = self.classify_triangle(item["vertices"])
+
+            results.append({
+                "tokens": item["tokens"],
+                "vertices": item["vertices"],
+                "count": item["count"],
+                "weight": item["weight"],
+                "geometry": geometry
+            })
+
+            if len(results) >= limit:
+                break
+
+        return results
+
+    def triangle_stats(self):
+        counts = {
+            "equilateral": 0,
+            "isosceles": 0,
+            "scalene": 0
+        }
+
+        for item in self.triangles.values():
+            kind = self.classify_triangle(
+                item["vertices"]
+            )["classification"]
+
+            counts[kind] += 1
+
+        return {
+            "stored_triangles": len(self.triangles),
+            "max_triangles": self.max_triangles,
+            "triangle_events": self.triangle_events,
+            "classifications": counts
+        }
+
+    # --------------------------------------------------------
+    # SIMPLICIAL AMPLITUDE PUMPING
+    # --------------------------------------------------------
+
+    def triangle_pumping(self, amplitudes, gain=1.0):
+        """
+        For each ordered triangle (u,v,w):
+
+            delta[w] += gain * T(u,v,w) * a[u] * a[v]
+
+        The returned map is an additional activation signal.
+        It does not directly mutate the persistent field.
+        """
+        if gain < 0:
+            raise ValueError("gain must be nonnegative")
+
+        injected = {}
+
+        for item in self.triangles.values():
+            u, v, w = item["vertices"]
+
+            au = amplitudes.get(u, 0.0)
+            av = amplitudes.get(v, 0.0)
+
+            if au == 0.0 or av == 0.0:
+                continue
+
+            amount = (
+                gain
+                * item["weight"]
+                * au
+                * av
+            )
+
+            injected[w] = injected.get(w, 0.0) + amount
+
+        return injected
+
+    def retrieve_simplicial(
+        self,
+        query,
+        steps=5,
+        dt=0.01,
+        strength=1.0,
+        gain=1.0,
+        limit=10
+    ):
+        """
+        Temporary retrieval pass:
+
+        1. Seed query token addresses.
+        2. Apply ordered trigram pumping.
+        3. Evolve using the existing weighted field.
+        4. Return the strongest resulting vertices.
+
+        Original persistent amplitudes, sources, velocity,
+        and iteration counter are restored afterwards.
+        """
+        if steps < 0:
+            raise ValueError("steps must be nonnegative")
+        if dt <= 0:
+            raise ValueError("dt must be positive")
+        if strength < 0:
+            raise ValueError("strength must be nonnegative")
+        if gain < 0:
+            raise ValueError("gain must be nonnegative")
+
+        field = self.field
+
+        previous_amplitudes = field.amplitudes[:]
+        previous_sources = field.sources[:]
+        previous_velocity = field.last_velocity[:]
+        previous_iteration = field.iteration
+
+        try:
+            field.amplitudes = [0.0] * field.vertices
+            field.clear_all_sources()
+
+            query_tokens = self.memory.tokenizer.tokenize(query)
+
+            for token in query_tokens:
+                address = self.memory.address(token)
+                field.amplitudes[address] += strength
+
+            for _ in range(steps):
+                # Higher-order injection from ordered triangles.
+                current = {
+                    address: value
+                    for address, value in enumerate(field.amplitudes)
+                    if value != 0.0
+                }
+
+                injected = self.triangle_pumping(
+                    current,
+                    gain=gain
+                )
+
+                for address, amount in injected.items():
+                    field.amplitudes[address] += amount
+
+                field.evolve_weighted(dt)
+
+            ranked = sorted(
+                enumerate(field.amplitudes),
+                key=lambda item: abs(item[1]),
+                reverse=True
+            )[:limit]
+
+            return [
+                {
+                    "vertex": address,
+                    "amplitude": amplitude,
+                    "matching_records": [
+                        {
+                            "id": record["id"],
+                            "input": record["input"],
+                            "payload": record["payload"]
+                        }
+                        for register in self.memory.registers.values()
+                        for record in register
+                        if record["address"] == address
+                    ]
+                }
+                for address, amplitude in ranked
+            ]
+
+        finally:
+            field.amplitudes = previous_amplitudes
+            field.sources = previous_sources
+            field.last_velocity = previous_velocity
+            field.iteration = previous_iteration
+
+
+# ============================================================
+# 12. EXTENDED MEMORY
+#     Original PolytopeLSHMemory remains available unchanged.
+# ============================================================
+
+class PolytopeSimplicialMemory(PolytopeLSHMemory):
+
+    def __init__(
+        self,
+        *args,
+        max_triangles=4096,
+        triangle_learning_rate=0.05,
+        symmetry_learning_rate=0.01,
+        square_threshold=0.15,
+        **kwargs
+    ):
+        super().__init__(*args, **kwargs)
+
+        self.simplicial = PolytopeSimplicialOverlay(
+            self,
+            max_triangles=max_triangles,
+            triangle_learning_rate=triangle_learning_rate,
+            symmetry_learning_rate=symmetry_learning_rate,
+            square_threshold=square_threshold
+        )
+
+    # --------------------------------------------------------
+    # STORE: preserve original storage, then observe trigrams.
+    # --------------------------------------------------------
+
+    def store(self, value, payload=None):
+        address = super().store(value, payload)
+
+        record = self.get_record(self.next_id - 1)
+
+        if record is not None:
+            self.simplicial.add_record_trigrams(record)
+
+        return address
+
+    # --------------------------------------------------------
+    # ASSOCIATION: preserve original learning, then observe
+    # pairwise symmetry from the resulting field state.
+    # --------------------------------------------------------
+
+    def coactivate_addresses(self, *args, **kwargs):
+        result = super().coactivate_addresses(*args, **kwargs)
+
+        result["symmetry_learning"] = (
+            self.simplicial.observe_pairwise()
+        )
+
+        return result
+
+    def coactivate_addresses_with_reference(self, *args, **kwargs):
+        result = super().coactivate_addresses_with_reference(
+            *args,
+            **kwargs
+        )
+
+        result["symmetry_learning"] = (
+            self.simplicial.observe_pairwise()
+        )
+
+        return result
+
+    # --------------------------------------------------------
+    # OVERLAY ACCESS
+    # --------------------------------------------------------
+
+    def retrieve_simplicial(self, query, **kwargs):
+        return self.simplicial.retrieve_simplicial(
+            query,
+            **kwargs
+        )
+
+    def square_completion_candidates(self, **kwargs):
+        return self.simplicial.square_completion_candidates(
+            **kwargs
+        )
+
+    def triangle_details(self, **kwargs):
+        return self.simplicial.triangle_details(
+            **kwargs
+        )
+
+    def overlay_stats(self):
+        return {
+            "symmetry": self.simplicial.symmetry_profile(),
+            "triangles": self.simplicial.triangle_stats()
+        }
+
+
+# ============================================================
+# 13. ADDITIVE OVERLAY EXPERIMENT
+# ============================================================
+
+def run_simplicial_overlay_experiment(memory):
+    print("\n======================================")
+    print(" SPARSE SIMPLICIAL OVERLAY")
+    print("======================================")
+
+    print("\n--- OVERLAY STATISTICS ---")
+
+    for key, value in memory.overlay_stats().items():
+        print(key, ":", value)
+
+    print("\n--- STORED TRIANGLE CLASSIFICATIONS ---")
+
+    for item in memory.triangle_details(limit=20):
+        print(
+            "Tokens:", item["tokens"],
+            "| Vertices:", item["vertices"],
+            "| Geometry:", item["geometry"]["classification"],
+            "| Hamming:", item["geometry"]["distances"],
+            "| Weight:", round(item["weight"], 6)
+        )
+
+    print("\n--- PAIRWISE SYMMETRY PROFILE ---")
+
+    profile = memory.simplicial.symmetry_profile()
+
+    for axis, weight in enumerate(profile["axis_weights"]):
+        print("Bit axis:", axis, "| Aggregate weight:", weight)
+
+    print("\n--- SQUARE COMPLETION CANDIDATES ---")
+
+    for item in memory.square_completion_candidates(
+        threshold=0.15,
+        max_candidates=20
+    ):
+        print(
+            "Candidate edge:",
+            item["u"], "<->", item["v"],
+            "| Missing weight:", round(item["missing_weight"], 6),
+            "| Three-side evidence:", round(item["evidence"], 6),
+            "| Axis:", item["axis"]
+        )
+
+    print("\n--- SIMPLICIAL RETRIEVAL ---")
+
+    results = memory.retrieve_simplicial(
+        "engine temperature",
+        steps=5,
+        dt=0.01,
+        strength=1.0,
+        gain=1.0,
+        limit=10
+    )
+
+    for item in results:
+        print(
+            "Vertex:", item["vertex"],
+            "| Amplitude:", round(item["amplitude"], 8),
+            "| Matching records:", item["matching_records"]
+        )
+
+
+# ============================================================
+# 14. EXTENDED DEMO ENTRY POINT
+# ============================================================
+
+def run_extended_demo(bits=12):
+    """
+    Run the original demo with the extended memory subclass.
+    All original experiments remain available.
+    """
+
+    memory = PolytopeSimplicialMemory(
+        bits=bits,
+        free_bits=4,
+        coupling=0.1,
+        decay=0.01,
+        max_triangles=4096
+    )
+
+    examples = [
+        ("The cat is sleeping on the sofa", "animal memory"),
+        ("A cat sleeps on a couch", "similar animal memory"),
+        ("The engine temperature is too high", "machine warning"),
+        ("Python programming uses dictionaries", "coding memory"),
+        ("A dog is playing in the garden", "animal memory"),
+        ("The motor is overheating", "machine warning"),
+        ("Python code uses hash tables", "coding memory"),
+        ("The weather is sunny today", "weather memory"),
+        ("A number is 42", "numeric memory"),
+        (42, "numeric memory")
+    ]
+
+    for value, payload in examples:
+        memory.store(value, payload)
+
+    # Run the original experiments without removing them.
+    run_amplitude_experiment(memory)
+    run_angular_experiment(memory)
+    run_association_experiment(memory)
+
+    # Run the new additive experiment.
+    run_simplicial_overlay_experiment(memory)
+
+    return memory
+
+
+# To run the extended version:
+#
+# if __name__ == "__main__":
+#     extended_memory = run_extended_demo(bits=12)
